@@ -1,0 +1,75 @@
+# PRIMARY FIX -- belongs in the arrow-adbc repo (dbt-labs/arrow-adbc), NOT dbt-core.
+#
+# Apply against dbt-labs/arrow-adbc at the rev pinned by dbt-core's Cargo.toml
+#   (rev d2808cf465feb6efc54ee862cb63104803535adb, tag apache-arrow-adbc-22-rust),
+#   file: c/driver/postgresql/CMakeLists.txt
+# Apply with:  patch -p1 < arrow-adbc-postgres-static-libpq.patch
+#          or: git apply arrow-adbc-postgres-static-libpq.patch   (leading comment
+#              lines are ignored by git apply's fragment scanner)
+#
+# WHY: The prebuilt `libadbc_driver_postgresql-*.dylib` that dbt Fusion downloads
+# is built from this file's SHARED target. On non-Windows the target links
+# ${LIBPQ_LINK_LIBRARIES}, which pkg-config derives from libpq.pc's `Libs:` line
+# (just `-lpq`). The vcpkg-static libpq.a it resolves to defines PQconnectdb /
+# sslVerifyProtocolVersion but calls out to libpgport / libpgcommon (pg_strcasecmp,
+# pg_getaddrinfo_all, pg_b64_encode, the SCRAM/HMAC helpers, ...) which live in
+# companion archives exposed only via libpq.pc's `Libs.private:` line. Those
+# companions never reach the SHARED link line, so ~349 Postgres-internal symbols
+# are left undefined. Apple shared drivers are built with `-undefined
+# dynamic_lookup` (c/cmake_modules/BuildUtils.cmake), so the missing symbols are
+# deferred to a flat-namespace lookup that finds nothing at load time and resolves
+# to NULL. The first one exercised on connect -- pg_strcasecmp() inside
+# sslVerifyProtocolVersion(), called from pqConnectOptions2() because libpq
+# defaults ssl_min_protocol_version to "TLSv1.2" for EVERY connection (any
+# sslmode, TLS or not) -- is a `bl` to a NULL stub -> jump to pc=0 -> SIGSEGV,
+# before any user SQL runs. Confirmed on the shipped 0.21.0+dbt0.21.0 dylib:
+#   otool -L  -> only libc++/libSystem (no libpq/libssl load commands)
+#   nm        -> _PQconnectdb/_sslVerifyProtocolVersion are T/t (defined) but
+#                _pg_strcasecmp/_pg_getaddrinfo_all/_pg_b64_encode are U (undefined)
+#   otool -tvV @ _sslVerifyProtocolVersion -> `bl ... symbol stub for _pg_strcasecmp`
+#
+# FIX: link the STATIC libpq closure into the SHARED target too, so pgport /
+# pgcommon / ssl / crypto land on the shared link line. This is scoped to the
+# postgres driver only -- it does NOT touch BuildUtils.cmake's global
+# `-undefined dynamic_lookup`, so no other Apple shared driver can regress.
+# Redshift is unaffected: it ships a separate, independently AWS-built
+# adbc_driver_redshift dylib.
+#
+# NOTE for a clean upstream PR to apache/arrow-adbc: guard the override so it only
+# fires when a static libpq is actually in use (dbt builds with the vcpkg static
+# triplet). For a distro build that has only a shared libpq.so, forcing the static
+# closure onto the shared driver may fail to link or statically absorb OpenSSL.
+# The `if(LIBPQ_STATIC_LINK_LIBRARIES)` guard below approximates this: pkg-config
+# only populates *_STATIC_LINK_LIBRARIES with the Libs.private closure when the
+# static archives are discoverable.
+
+--- a/c/driver/postgresql/CMakeLists.txt
++++ b/c/driver/postgresql/CMakeLists.txt
+@@ -23,7 +23,27 @@ if(WIN32)
+   set(LIBPQ_INCLUDE_DIRS)
+ else()
+   find_package(PkgConfig)
+   pkg_check_modules(LIBPQ REQUIRED libpq)
++  # The libpq we link against (vcpkg static triplet) is a static archive whose
++  # calls into libpgport / libpgcommon (pg_strcasecmp, pg_getaddrinfo_all,
++  # pg_b64_encode, the SCRAM/HMAC helpers, ...) live in companion archives that
++  # libpq.pc exposes only via `Libs.private:` -- i.e. `pkg-config --static`.
++  # LIBPQ_LINK_LIBRARIES reflects only `Libs:` (-lpq), so linking it into the
++  # SHARED driver leaves those companion symbols undefined. Because Apple shared
++  # drivers are built with `-undefined dynamic_lookup` (see
++  # c/cmake_modules/BuildUtils.cmake), the gap is silently deferred to a
++  # flat-namespace lookup that resolves to NULL at load and SIGSEGVs on connect
++  # (pg_strcasecmp in sslVerifyProtocolVersion during pqConnectOptions2). Link
++  # the full static closure into the shared target as well. Prefer the absolute
++  # paths in *_STATIC_LINK_LIBRARIES; fall back to the name list if unset.
++  if(LIBPQ_STATIC_LINK_LIBRARIES)
++    set(LIBPQ_LINK_LIBRARIES ${LIBPQ_STATIC_LINK_LIBRARIES})
++  elseif(LIBPQ_STATIC_LIBRARIES)
++    set(LIBPQ_LINK_LIBRARIES ${LIBPQ_STATIC_LIBRARIES})
++  endif()
++  if(LIBPQ_STATIC_LIBRARY_DIRS)
++    link_directories(${LIBPQ_STATIC_LIBRARY_DIRS})
++  endif()
+ endif()
+ 
+ add_arrow_lib(adbc_driver_postgresql

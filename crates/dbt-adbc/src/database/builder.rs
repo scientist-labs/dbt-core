@@ -226,6 +226,11 @@ impl Builder {
         Ok(builder)
     }
 
+    /// Borrow the currently-configured URI, if any.
+    pub fn uri(&self) -> Option<&Url> {
+        self.uri.as_ref()
+    }
+
     /// Use the provided URI ([`Self::uri`]).
     pub fn with_uri(&mut self, uri: Url) -> &mut Self {
         // override the username/password if they are present in the URI

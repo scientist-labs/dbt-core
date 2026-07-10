@@ -328,6 +328,44 @@ mod tests {
         execute_statement(Backend::Postgres)
     }
 
+    /// Regression guard for the EXPERIMENTAL Postgres adapter connect SIGSEGV.
+    ///
+    /// The shipped `libadbc_driver_postgresql-0.21.0+dbt0.21.0` dylib was
+    /// mis-linked: its SHARED target pulled in libpq's static archive but not
+    /// the companion `libpgport`/`libpgcommon` archives (they are only exposed
+    /// via `libpq.pc`'s `Libs.private`, which the driver's CMake consumed only
+    /// for the STATIC target). Combined with the blanket Apple
+    /// `-undefined dynamic_lookup` link flag, Postgres-internal symbols
+    /// (`pg_strcasecmp`, `pg_getaddrinfo_all`, `pg_b64_encode`, the SCRAM/HMAC
+    /// helpers, ...) were left as unbound flat-namespace externals that resolve
+    /// to NULL at load. The first one hit on connect -- `pg_strcasecmp` inside
+    /// `sslVerifyProtocolVersion()` during `pqConnectOptions2()` (reached
+    /// because libpq defaults `ssl_min_protocol_version` to "TLSv1.2", so it
+    /// fires for *every* sslmode, TLS or not) -- jumps to address 0 and
+    /// SIGSEGVs before any user SQL runs.
+    ///
+    /// This test isolates the connect step (no statement execution) so a
+    /// regression surfaces as close to the driver-load boundary as possible.
+    /// With the broken dylib the whole test process dies with SIGSEGV; with a
+    /// correctly-linked dylib it opens a connection and returns Ok.
+    ///
+    /// Point `ADBC_POSTGRES_URI` at a TLS-enabled server (an RDS analog) and
+    /// include `sslmode=require` in the URI to exercise the SSL code path where
+    /// the crash lives, e.g.:
+    ///   export ADBC_POSTGRES_URI="postgres://user:pw@host:5432/db?sslmode=require"
+    #[test_with::env(ADBC_POSTGRES_URI)]
+    #[test]
+    fn postgres_connect_smoke() -> Result<()> {
+        // Merely opening a connection drives the driver through
+        // PostgresDatabaseInit -> PostgresDatabase::Connect -> PQconnectdb,
+        // which is the exact path that SIGSEGVs on a mis-linked dylib.
+        let mut connection = connection_for(Backend::Postgres)?;
+        // Touch the connection so the compiler cannot elide the open and so we
+        // also cross the first post-connect metadata round-trip.
+        let _ = connection.new_statement()?;
+        Ok(())
+    }
+
     #[test_with::env(DATABRICKS_TOKEN)]
     #[test]
     fn statement_execute_databricks() -> Result<()> {
